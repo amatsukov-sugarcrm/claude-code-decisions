@@ -234,6 +234,7 @@ test('a turn left unread by a reload is read when the mod starts again', async (
   const stored = new Map<string, unknown>([
     ['pending', { shape: 'pending-1', value: [{ id: 1, turn: 'DEVELOPER: tasks.txt\n\nAGENT: Renamed notes.txt to tasks.txt.', who: '' }] }],
     ['items', { shape: 'items-1', value: [{ id: 1, kind: 'need', text: 'Choose todo.txt or tasks.txt', who: '', isResolved: false }] }],
+    ['answers', ['Developer: "sent after that turn"']],
   ])
   let version = 1
   on('state.get', (_, e) => ({ value: { value: stored.get(e.key), version: stored.has(e.key) ? 1 : 0 } }))
@@ -256,6 +257,7 @@ test('a turn left unread by a reload is read when the mod starts again', async (
 
   expect(prompts).toHaveLength(1)
   expect(prompts[0]).toContain('DEVELOPER: tasks.txt')
+  expect(answersBlock(prompts[0]!)).toBe('(none)')
   expect(stored.get('pending')).toEqual({ shape: 'pending-1', value: [] })
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await pane.find({ type: 'Text', text: /^Needs you/ }))?.text).toBe('Needs you (0)')
@@ -607,4 +609,167 @@ test('the filter above Decided by Agent shows one kind at a time', async ($, on)
   await pane.press({ key: 'filter-all' })
   expect(await shownTexts()).toHaveLength(3)
   await pane.unmount()
+})
+
+const QUESTION = 'Do coupons stack?'
+const ASKED = { questions: [{ question: QUESTION, header: 'Coupons', options: [], multiSelect: false }] }
+const ANSWERS_HEAD = "The developer's answers and instructions in this session:\n"
+
+const answered = (more: object = {}) => ({ ...ASKED, answers: { [QUESTION]: 'No, take the largest' }, ...more })
+
+const answersBlock = (prompt: string) => prompt.split(ANSWERS_HEAD)[1]!.split('\n\nThis turn is from:')[0]!
+
+function askingTurn(on: On, uses: { tool_use_id: string; result?: unknown; text?: string; isError?: true }[], prompts: string[], systems: string[] = []) {
+  const clock = mock.clock(on)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  on('session.messages', () => ({
+    value: [
+      { role: 'assistant', text: 'One thing to settle.', toolUses: uses.map(use => ({ tool: 'AskUserQuestion', input: ASKED, ...use })) },
+    ],
+  }))
+  on('model.complete', (_, e) => {
+    prompts.push(String(e.prompt))
+    systems.push(String(e.system))
+    return { value: { isAnswered: true, text: '{"decisions":[],"needs":[],"resolved":[]}', usage: USAGE } }
+  })
+
+  return clock
+}
+
+test('the question the agent asked and the answer of the developer reach the model', async ($, on) => {
+  const prompts: string[] = []
+  const systems: string[] = []
+  const clock = askingTurn(on, [
+    { tool_use_id: 'q1', result: answered({ annotations: { [QUESTION]: { notes: 'until March' } } }) },
+    { tool_use_id: 'q2', result: { ...ASKED, answers: {}, response: 'Ask me after the release' } },
+  ], prompts, systems)
+
+  await turn($, 't1')
+  await clock.settle()
+
+  expect(prompts[0]).toContain(`AGENT ASKED: ${QUESTION}\n\nDEVELOPER ANSWERED: No, take the largest (note: until March)`)
+  expect(prompts[0]).toContain('DEVELOPER ANSWERED: Ask me after the release')
+  expect(systems[0]).toContain('DEVELOPER ANSWERED')
+  expect(systems[0]).toContain('not even when a subagent or a later turn carries it out')
+})
+
+test('a question that timed out or was refused is not an answer of the developer', async ($, on) => {
+  const prompts: string[] = []
+  const clock = askingTurn(on, [
+    { tool_use_id: 'q1', result: answered({ afkTimeoutMs: 60_000 }) },
+    { tool_use_id: 'q2', isError: true, text: 'The user does not want to proceed with this tool use.' },
+    { tool_use_id: 'q3', result: { ...ASKED, answers: {} } },
+  ], prompts)
+
+  await turn($, 't1')
+  await clock.settle()
+
+  expect(prompts[0]!.match(/DEVELOPER did not answer/g)).toHaveLength(3)
+  expect(prompts[0]).not.toContain('DEVELOPER ANSWERED:')
+  expect(prompts[0]).not.toContain('take the largest')
+})
+
+test('without a structured result the model reads what the tool returned, not as an answer of the developer', async ($, on) => {
+  const prompts: string[] = []
+  const clock = askingTurn(on, [{ tool_use_id: 'q1', text: 'No response after 60s.' }], prompts)
+
+  await turn($, 't1')
+  await clock.settle()
+
+  expect(prompts[0]).toContain(`AGENT ASKED: ${QUESTION}\n\nAskUserQuestion RETURNED: No response after 60s.`)
+  expect(prompts[0]).not.toContain('DEVELOPER ANSWERED:')
+})
+
+test('an answer to AskUserQuestion is still known when a subagent reports', async ($, on) => {
+  const prompts: string[] = []
+  const clock = engine(on, [], prompts)
+  on('tool.call', () => ({ result: answered() }))
+
+  await $.tool.call({ tool: 'AskUserQuestion', tool_use_id: 'q1', ...ASKED })
+  await turn($, 't1', 'a1')
+  await clock.settle()
+
+  expect(answersBlock(prompts[0]!)).toBe(`Agent asked: "${QUESTION}" → Developer: "No, take the largest"`)
+})
+
+test('a timed out or refused question is not remembered', async ($, on) => {
+  const prompts: string[] = []
+  const clock = engine(on, [], prompts)
+  const outcomes = [{ result: answered({ afkTimeoutMs: 60_000 }) }, { deny: 'no' }, { isError: true as const, result: 'rejected', text: 'rejected' }]
+  on('tool.call', () => outcomes.shift()!)
+
+  for (const id of ['q1', 'q2', 'q3']) await $.tool.call({ tool: 'AskUserQuestion', tool_use_id: id, ...ASKED })
+  await turn($, 't1', 'a1')
+  await clock.settle()
+
+  expect(answersBlock(prompts[0]!)).toBe('(none)')
+})
+
+test("a reply in the chat is remembered with the end of the agent's message before it", async ($, on) => {
+  const prompts: string[] = []
+  const clock = engine(on, [], prompts)
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+
+  await $.prompt.submit({ text: 'Keep the old one', origin: { kind: 'composer' }, wait: false })
+  await $.prompt.submit({ text: 'A task finished', origin: { kind: 'task-notification' }, wait: false })
+  await $.prompt.submit({ text: '/decisions', origin: { kind: 'composer' }, wait: false })
+  await $.prompt.submit({ text: '  ', origin: { kind: 'composer' }, wait: false })
+  await $.prompt.submit({ text: '/tmp/cart.log shows it', origin: { kind: 'bridge' }, wait: false })
+  await turn($, 't1', 'a1')
+  await clock.settle()
+
+  const agent = 'Agent: "I skipped the coupon step and need your Stripe key."'
+  expect(answersBlock(prompts[0]!)).toBe(`${agent} → Developer: "Keep the old one"\n${agent} → Developer: "/tmp/cart.log shows it"`)
+})
+
+test('only the last 20 replies are kept, each side clipped', async ($, on) => {
+  const prompts: string[] = []
+  const clock = mock.clock(on)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  on('session.messages', (_, e) => ({
+    value: e.agentId === 'a1' ? [{ role: 'assistant', text: 'Done.', toolUses: [] }] : [{ role: 'assistant', text: `${'x'.repeat(500)} Which one?`, toolUses: [] }],
+  }))
+  on('agent.list', () => ({ value: [] }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('model.complete', (_, e) => {
+    prompts.push(String(e.prompt))
+    return { value: { isAnswered: true, text: '{"decisions":[],"needs":[],"resolved":[]}', usage: USAGE } }
+  })
+
+  for (let n = 1; n <= 21; n++) await $.prompt.submit({ text: `reply ${n} ${'y'.repeat(500)}`, origin: { kind: 'sdk' }, wait: false })
+  await turn($, 't1', 'a1')
+  await clock.settle()
+
+  const lines = answersBlock(prompts[0]!).split('\n')
+  expect(lines).toHaveLength(20)
+  expect(lines[0]).toContain('Developer: "reply 2 ')
+  expect(lines[0]).toContain('x Which one?" → Developer')
+  expect(lines[0]!.length).toBeLessThan(430)
+})
+
+test('the text that entered is remembered, not the text another hook rewrote', async ($, on) => {
+  const prompts: string[] = []
+  const clock = engine(on, [], prompts)
+  on('prompt.submit', (_, e) => ({ text: e.text === 'Drop it all' ? '' : 'Keep the new one' }))
+
+  await $.prompt.submit({ text: 'Keep the old one', origin: { kind: 'composer' }, wait: false })
+  await $.prompt.submit({ text: 'Drop it all', origin: { kind: 'composer' }, wait: false })
+  await turn($, 't1', 'a1')
+  await clock.settle()
+
+  expect(answersBlock(prompts[0]!)).toBe('Agent: "I skipped the coupon step and need your Stripe key." → Developer: "Keep the new one"')
+})
+
+test('a queued turn is read without the replies the developer sent after it finished', async ($, on) => {
+  const prompts: string[] = []
+  const clock = engine(on, [], prompts)
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+
+  await turn($, 't1', 'a1')
+  await $.prompt.submit({ text: 'Use the largest coupon', origin: { kind: 'composer' }, wait: false })
+  await clock.settle()
+
+  expect(answersBlock(prompts[0]!)).toBe('(none)')
 })

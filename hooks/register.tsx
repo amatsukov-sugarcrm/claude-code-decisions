@@ -2,17 +2,20 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionMessage, ToolSpec } from 'claude-code'
 
 import type { PendingTurn, SummaryItem } from '../types'
-import { RECORD, SCHEMA, SYSTEM, clipAsk, foundFrom, isOpenNeed, merge, parseFound, planFrom, promptFor, turnText } from './summary'
+import { MAX_ANSWERS, RECORD, SCHEMA, SYSTEM, askedEntries, clipAsk, foundFrom, isOpenNeed, merge, parseFound, planFrom, promptFor, replyEntry, turnText } from './summary'
 
 const PANE = 'decisions'
 const TITLE = 'Decisions'
 const MAIN_TURN_ROWS = 40
 const MODEL = 'haiku'
 const PANE_DECISIONS = 100
+const DEVELOPER_ORIGINS: readonly string[] = ['composer', 'bridge', 'sdk']
+const SLASH_COMMAND = /^\/[\w:-]+(\s|$)/
 
 const items = atom({ plugin: 'decisions', key: 'items' } as const, [] as SummaryItem[], { shape: 'items-1' })
 const ask = atom({ plugin: 'decisions', key: 'ask' } as const, '')
 const plan = atom({ plugin: 'decisions', key: 'plan' } as const, '')
+const answers = atom({ plugin: 'decisions', key: 'answers' } as const, [] as string[])
 const model = atom({ plugin: 'decisions', key: 'model' } as const, '')
 const pending = atom({ plugin: 'decisions', key: 'pending' } as const, [] as PendingTurn[], { shape: 'pending-1' })
 
@@ -51,12 +54,17 @@ async function rowsOf($: EngineInterface, query: { agentId?: string; last?: numb
   return Array.isArray(rows) ? (rows as SessionMessage[]) : []
 }
 
-async function classify($: EngineInterface, turn: string, who: string) {
+async function remember($: EngineInterface, entries: string[]) {
+  if (entries.length === 0) return
+  await update($, answers, now => [...now, ...entries].slice(-MAX_ANSWERS), { lasts: 'transcript' })
+}
+
+async function classify($: EngineInterface, turn: string, who: string, replies: readonly string[]) {
   const [list, first, approved] = await Promise.all([read($, items), read($, ask), read($, plan)])
   const answer = await $.model.complete({
     model: MODEL,
     system: SYSTEM,
-    prompt: promptFor(turn, who, list, first, approved),
+    prompt: promptFor(turn, who, list, first, approved, replies),
     schema: SCHEMA,
     maxTokens: 2000,
     timeoutMs: 90_000,
@@ -79,7 +87,7 @@ async function classify($: EngineInterface, turn: string, who: string) {
 async function readPending($: EngineInterface) {
   for (let first = (await read($, pending))[0]; first !== undefined; first = (await read($, pending))[0]) {
     const done = first.id
-    await classify($, first.turn, first.who)
+    await classify($, first.turn, first.who, first.answers ?? [])
     await update($, pending, now => now.filter(one => one.id !== done))
   }
 }
@@ -221,6 +229,25 @@ export const register: Register = (on, options) => {
     })
   }
 
+  if (isHaiku) on('tool.call', { tool: 'AskUserQuestion' }, async ($, e, next) => {
+    const answered = await next(e)
+    if (answered.deny === undefined && !answered.isError) await remember($, askedEntries(answered.result))
+
+    return answered
+  })
+
+  if (isHaiku) on('prompt.submit', async ($, e, next) => {
+    const reply = e.text.trim()
+    if (!DEVELOPER_ORIGINS.includes(e.origin.kind) || reply === '' || SLASH_COMMAND.test(reply)) return next(e)
+    // Read before next(e): afterwards the transcript may already hold what answers this reply.
+    const said = (await rowsOf($, { last: 5 })).findLast(row => row.role === 'assistant' && row.text.trim() !== '')
+    const entered = await next(e)
+    const sent = entered.drop === undefined ? entered.text.trim() : ''
+    if (sent !== '') await remember($, [replyEntry(said?.text ?? '', sent)])
+
+    return entered
+  })
+
   if (isHaiku) on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
       const last = await rowsOf($, { last: 1 })
@@ -234,6 +261,8 @@ export const register: Register = (on, options) => {
   })
 
   if (isHaiku) on('turn.complete', async ($, e, next) => {
+    // Taken now: a queued turn must not be judged by what the developer says after it finished.
+    const replies = await read($, answers)
     const answered = await next(e)
     const started = turns.get(e.turnId)
     turns.delete(e.turnId)
@@ -253,7 +282,7 @@ export const register: Register = (on, options) => {
     let turn = turnText(rows, prompt)
     if (turn === '' && e.agentId !== undefined) turn = turnText([{ role: 'assistant', text: e.answer }], prompt)
     if (turn !== '') {
-      await update($, pending, now => [...now, { id: (now.at(-1)?.id ?? 0) + 1, turn, who }])
+      await update($, pending, now => [...now, { id: (now.at(-1)?.id ?? 0) + 1, turn, who, answers: replies }])
       readLater($)
     }
 
