@@ -2,15 +2,14 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionMessage, ToolSpec } from 'claude-code'
 
 import type { PendingTurn, SummaryItem } from '../types'
-import { MAX_ANSWERS, RECORD, SCHEMA, SYSTEM, askedEntries, clipAsk, foundFrom, isOpenNeed, merge, parseFound, planFrom, promptFor, replyEntry, turnText } from './summary'
+import { MAX_ANSWERS, RECORD, SCHEMA, SYSTEM, askedEntries, clipAsk, foundFrom, isOpenNeed, merge, parseFound, planFrom, promptFor, replyEntry, splitQuotes, turnText } from './summary'
 
 const PANE = 'decisions'
 const TITLE = 'Decisions'
 const MAIN_TURN_ROWS = 40
 const MODEL = 'haiku'
 const PANE_DECISIONS = 100
-const DEVELOPER_ORIGINS: readonly string[] = ['composer', 'bridge', 'sdk']
-const SLASH_COMMAND = /^\/[\w:-]+(\s|$)/
+const DEVELOPER_ORIGINS: readonly string[] = ['composer', 'bridge', 'sdk', 'slack-ping']
 
 const items = atom({ plugin: 'decisions', key: 'items' } as const, [] as SummaryItem[], { shape: 'items-1' })
 const ask = atom({ plugin: 'decisions', key: 'ask' } as const, '')
@@ -238,12 +237,12 @@ export const register: Register = (on, options) => {
 
   if (isHaiku) on('prompt.submit', async ($, e, next) => {
     const reply = e.text.trim()
-    if (!DEVELOPER_ORIGINS.includes(e.origin.kind) || reply === '' || SLASH_COMMAND.test(reply)) return next(e)
+    if (!DEVELOPER_ORIGINS.includes(e.origin.kind) || e.isMeta || reply === '' || e.command?.args.trim() === '') return next(e)
     // Read before next(e): afterwards the transcript may already hold what answers this reply.
     const said = (await rowsOf($, { last: 5 })).findLast(row => row.role === 'assistant' && row.text.trim() !== '')
     const entered = await next(e)
-    const sent = entered.drop === undefined ? entered.text.trim() : ''
-    if (sent !== '') await remember($, [replyEntry(said?.text ?? '', sent)])
+    const { quoted, own } = splitQuotes(entered.drop === undefined ? entered.text : '')
+    if (own !== '') await remember($, [replyEntry(quoted || (said?.text ?? ''), own)])
 
     return entered
   })

@@ -8,8 +8,8 @@ const MAX_WHO_CHARS = 60
 const MAX_TOOL_CHARS = 100
 const MAX_TEXT_CHARS = 240
 const RECENT_DECISIONS = 20
-const MAX_REPLY_CHARS = 400
-const MAX_SIDE_CHARS = 200
+const MAX_SIDE_CHARS = 400
+const MAX_TURN_ANSWER_CHARS = 4_000
 export const MAX_ANSWERS = 20
 
 export const SYSTEM = `You read one turn of a Claude Code session (the main session or one of its subagents) and pick out what the developer should see in a running summary beside the chat. Answer only with JSON of this shape: {"decisions":[{"kind":"plan|review|choice","text":"..."}],"needs":[{"text":"..."}],"resolved":[3]}
@@ -98,7 +98,9 @@ type Answered = Asked & {
   afkTimeoutMs?: number
 }
 
-const questionsOf = (asked: Asked) => (asked.questions ?? []).map(one => String(one.question)).join(' / ')
+// The input of a refused or rejected call is whatever the agent sent, so its shape is not trusted.
+const questionsOf = ({ questions }: Asked) =>
+  Array.isArray(questions) ? (questions as Asked['questions'] & object).flatMap(one => (typeof one?.question === 'string' ? [one.question] : [])).join(' / ') : ''
 
 /** What the developer replied in an AskUserQuestion result; empty when the dialog timed out or got no answer. */
 export function answersOf(result: unknown): { question: string; answer: string }[] {
@@ -119,19 +121,30 @@ export function answersOf(result: unknown): { question: string; answer: string }
 function askedLines(use: ToolUse): string[] {
   const replies = answersOf(use.result)
   if (replies.length > 0) {
-    return replies.flatMap(one => [`AGENT ASKED: ${clip(one.question, MAX_REPLY_CHARS)}`, `DEVELOPER ANSWERED: ${clip(one.answer, MAX_REPLY_CHARS)}`])
+    return replies.flatMap(one => [`AGENT ASKED: ${clip(one.question, MAX_SIDE_CHARS)}`, `DEVELOPER ANSWERED: ${clip(one.answer, MAX_TURN_ANSWER_CHARS)}`])
   }
-  // Without the structured result a timeout cannot be told from an answer, so the text is not labelled as one.
-  const returned = use.result === undefined && !use.isError ? (use.text ?? '') : ''
+  // A refusal, or a text without the structured result, may not be an answer, so it is not labelled as one.
+  const returned = use.isError || use.result === undefined ? (use.text ?? '').trim() : ''
 
   return [
-    `AGENT ASKED: ${clip(questionsOf(use.input as Asked), MAX_REPLY_CHARS)}`,
-    returned === '' ? 'DEVELOPER did not answer' : `AskUserQuestion RETURNED: ${clip(returned, MAX_REPLY_CHARS)}`,
+    `AGENT ASKED: ${clip(questionsOf(use.input as Asked), MAX_SIDE_CHARS)}`,
+    returned === '' ? 'DEVELOPER did not answer' : `AskUserQuestion RETURNED: ${clip(returned, MAX_TURN_ANSWER_CHARS)}`,
   ]
 }
 
 export function askedEntries(result: unknown): string[] {
   return answersOf(result).map(one => `Agent asked: "${clip(one.question, MAX_SIDE_CHARS)}" → Developer: "${clip(one.answer, MAX_SIDE_CHARS)}"`)
+}
+
+/** A reply's `>` lines, without their markers, apart from the developer's own lines. */
+export function splitQuotes(text: string): { quoted: string; own: string } {
+  const lines = text.split('\n')
+  const isQuote = (line: string) => line.trimStart().startsWith('>')
+
+  return {
+    quoted: lines.filter(isQuote).map(line => line.replace(/^[\s>]+/, '')).join('\n').trim(),
+    own: lines.filter(line => !isQuote(line)).join('\n').trim(),
+  }
 }
 
 export function replyEntry(said: string, reply: string): string {

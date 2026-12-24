@@ -1,4 +1,4 @@
-import type { AgentInfo, On } from 'claude-code'
+import type { AgentInfo, On, SessionMessage } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
@@ -619,7 +619,7 @@ const answered = (more: object = {}) => ({ ...ASKED, answers: { [QUESTION]: 'No,
 
 const answersBlock = (prompt: string) => prompt.split(ANSWERS_HEAD)[1]!.split('\n\nThis turn is from:')[0]!
 
-function askingTurn(on: On, uses: { tool_use_id: string; result?: unknown; text?: string; isError?: true }[], prompts: string[], systems: string[] = []) {
+function askingTurn(on: On, uses: { tool_use_id: string; input?: Record<string, unknown>; result?: unknown; text?: string; isError?: true }[], prompts: string[], systems: string[] = []) {
   const clock = mock.clock(on)
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }))
@@ -658,7 +658,7 @@ test('a question that timed out or was refused is not an answer of the developer
   const prompts: string[] = []
   const clock = askingTurn(on, [
     { tool_use_id: 'q1', result: answered({ afkTimeoutMs: 60_000 }) },
-    { tool_use_id: 'q2', isError: true, text: 'The user does not want to proceed with this tool use.' },
+    { tool_use_id: 'q2', isError: true, text: '  ' },
     { tool_use_id: 'q3', result: { ...ASKED, answers: {} } },
   ], prompts)
 
@@ -679,6 +679,53 @@ test('without a structured result the model reads what the tool returned, not as
 
   expect(prompts[0]).toContain(`AGENT ASKED: ${QUESTION}\n\nAskUserQuestion RETURNED: No response after 60s.`)
   expect(prompts[0]).not.toContain('DEVELOPER ANSWERED:')
+})
+
+test('the text of a refused question reaches the model, not as an answer of the developer', async ($, on) => {
+  const prompts: string[] = []
+  const clock = askingTurn(on, [{ tool_use_id: 'q1', isError: true, result: 'Refused: ask after the release', text: 'Refused: ask after the release' }], prompts)
+
+  await turn($, 't1')
+  await clock.settle()
+
+  expect(prompts[0]).toContain(`AGENT ASKED: ${QUESTION}\n\nAskUserQuestion RETURNED: Refused: ask after the release`)
+  expect(prompts[0]).not.toContain('DEVELOPER did not answer')
+  expect(prompts[0]).not.toContain('DEVELOPER ANSWERED:')
+})
+
+test('malformed questions do not stop the turn from being read', async ($, on) => {
+  const prompts: string[] = []
+  const clock = askingTurn(on, [
+    { tool_use_id: 'q1', isError: true, input: { questions: '[{"question":"Do coupons stack?"}]' } },
+    { tool_use_id: 'q2', input: { questions: [null] } },
+    { tool_use_id: 'q3', result: { questions: 'x', response: 'Later' } },
+  ], prompts)
+
+  await turn($, 't1')
+  await clock.settle()
+
+  expect(prompts[0]).toContain('AGENT: One thing to settle.')
+  expect(prompts[0]).toContain('DEVELOPER ANSWERED: Later')
+})
+
+test('the answer of the developer is cut only past 4000 characters in the text of the turn it was given in', async ($, on) => {
+  const prompts: string[] = []
+  const whole = `${'a'.repeat(600)} end`
+  const huge = 'b'.repeat(50_000)
+  const clock = askingTurn(on, [
+    { tool_use_id: 'q1', result: answered({ answers: { [QUESTION]: whole } }) },
+    { tool_use_id: 'q2', result: answered({ answers: { [QUESTION]: huge } }) },
+    { tool_use_id: 'q3', text: huge },
+  ], prompts)
+
+  await turn($, 't1')
+  await clock.settle()
+
+  const cut = `${'b'.repeat(3999)}…`
+  expect(prompts[0]).toContain('AGENT: One thing to settle.\n\nAGENT RAN: AskUserQuestion')
+  expect(prompts[0]).toContain(`AGENT ASKED: ${QUESTION}\n\nDEVELOPER ANSWERED: ${whole}\n\n`)
+  expect(prompts[0]).toContain(`AGENT ASKED: ${QUESTION}\n\nDEVELOPER ANSWERED: ${cut}\n\n`)
+  expect(prompts[0]!.endsWith(`AskUserQuestion RETURNED: ${cut}`)).toBe(true)
 })
 
 test('an answer to AskUserQuestion is still known when a subagent reports', async ($, on) => {
@@ -713,14 +760,143 @@ test("a reply in the chat is remembered with the end of the agent's message befo
 
   await $.prompt.submit({ text: 'Keep the old one', origin: { kind: 'composer' }, wait: false })
   await $.prompt.submit({ text: 'A task finished', origin: { kind: 'task-notification' }, wait: false })
-  await $.prompt.submit({ text: '/decisions', origin: { kind: 'composer' }, wait: false })
   await $.prompt.submit({ text: '  ', origin: { kind: 'composer' }, wait: false })
-  await $.prompt.submit({ text: '/tmp/cart.log shows it', origin: { kind: 'bridge' }, wait: false })
+  await $.prompt.submit({ text: '/tmp is full, write to /var instead', origin: { kind: 'bridge' }, wait: false })
   await turn($, 't1', 'a1')
   await clock.settle()
 
   const agent = 'Agent: "I skipped the coupon step and need your Stripe key."'
-  expect(answersBlock(prompts[0]!)).toBe(`${agent} → Developer: "Keep the old one"\n${agent} → Developer: "/tmp/cart.log shows it"`)
+  expect(answersBlock(prompts[0]!)).toBe(`${agent} → Developer: "Keep the old one"\n${agent} → Developer: "/tmp is full, write to /var instead"`)
+})
+
+test('a slash command is remembered only when it carries arguments', async ($, on) => {
+  const prompts: string[] = []
+  const clock = engine(on, [], prompts)
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  const submit = (name: string, args: string) =>
+    $.prompt.submit({ text: `/${name} ${args}`, command: { name, args }, origin: { kind: 'composer' }, wait: false })
+
+  await submit('decisions', '')
+  await submit('compact', '  ')
+  await submit('implement', 'add a new callback directly')
+  await turn($, 't1', 'a1')
+  await clock.settle()
+
+  expect(answersBlock(prompts[0]!)).toBe('Agent: "I skipped the coupon step and need your Stripe key." → Developer: "/implement add a new callback directly"')
+})
+
+test('quoted lines of a reply take the place of the agent message as its question', async ($, on) => {
+  const prompts: string[] = []
+  const clock = engine(on, [], prompts)
+  const entered: string[] = []
+  on('prompt.submit', (_, e) => {
+    entered.push(e.text)
+    return { text: e.text }
+  })
+  const quoted = '> Add the Stripe key to .env\n  > and the webhook secret\nUse the test key'
+
+  await $.prompt.submit({ text: quoted, origin: { kind: 'composer' }, wait: false })
+  await $.prompt.submit({ text: '> Add the Stripe key to .env\n', origin: { kind: 'composer' }, wait: false })
+  await turn($, 't1', 'a1')
+  await clock.settle()
+
+  expect(entered[0]).toBe(quoted)
+  expect(answersBlock(prompts[0]!)).toBe('Agent: "Add the Stripe key to .env and the webhook secret" → Developer: "Use the test key"')
+})
+
+test('a reply that quotes two questions is remembered with both and with both answers', async ($, on) => {
+  const prompts: string[] = []
+  const clock = engine(on, [], prompts)
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+
+  await $.prompt.submit({ text: '> Do coupons stack?\nNo\n\n>> Which key?\nThe test one', origin: { kind: 'composer' }, wait: false })
+  await turn($, 't1', 'a1')
+  await clock.settle()
+
+  expect(answersBlock(prompts[0]!)).toBe('Agent: "Do coupons stack? Which key?" → Developer: "No The test one"')
+})
+
+test('each side of a remembered exchange keeps up to 400 characters', async ($, on) => {
+  const prompts: string[] = []
+  const clock = engine(on, [], prompts)
+  const long = 'z'.repeat(400)
+  on('tool.call', () => ({ result: { ...ASKED, answers: { [QUESTION]: long } } }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+
+  await $.tool.call({ tool: 'AskUserQuestion', tool_use_id: 'q1', ...ASKED })
+  await $.prompt.submit({ text: long, origin: { kind: 'composer' }, wait: false })
+  await turn($, 't1', 'a1')
+  await clock.settle()
+
+  const lines = answersBlock(prompts[0]!).split('\n')
+  expect(lines).toHaveLength(2)
+  for (const line of lines) expect(line).toContain(`Developer: "${long}"`)
+})
+
+test('a prompt the developer does not see as typed is not remembered, a ping from Slack is', async ($, on) => {
+  const prompts: string[] = []
+  const clock = engine(on, [], prompts)
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+
+  await $.prompt.submit({ text: 'A reminder to commit', isMeta: true, origin: { kind: 'composer' }, wait: false })
+  await $.prompt.submit({ text: 'Ship it on Friday', origin: { kind: 'slack-ping' }, wait: false })
+  await turn($, 't1', 'a1')
+  await clock.settle()
+
+  expect(answersBlock(prompts[0]!)).toBe('Agent: "I skipped the coupon step and need your Stripe key." → Developer: "Ship it on Friday"')
+})
+
+test("a reply is paired with the agent's message from before the reply entered", async ($, on) => {
+  const prompts: string[] = []
+  const rows: SessionMessage[] = [
+    { role: 'assistant', text: 'Do coupons stack?', toolUses: [] },
+    { role: 'assistant', text: '', toolUses: [{ tool_use_id: 't1', tool: 'Read', input: {} }] },
+  ]
+  const clock = mock.clock(on)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  on('session.messages', (_, e) => ({ value: e.agentId === 'a1' ? [{ role: 'assistant', text: 'Done.', toolUses: [] }] : [...rows] }))
+  on('agent.list', () => ({ value: [] }))
+  on('prompt.submit', (_, e) => {
+    rows.push({ role: 'assistant', text: 'Noted, they do not stack.', toolUses: [] })
+    return { text: e.text }
+  })
+  on('model.complete', (_, e) => {
+    prompts.push(String(e.prompt))
+    return { value: { isAnswered: true, text: '{"decisions":[],"needs":[],"resolved":[]}', usage: USAGE } }
+  })
+
+  await $.prompt.submit({ text: 'No', origin: { kind: 'composer' }, wait: false })
+  await turn($, 't1', 'a1')
+  await clock.settle()
+
+  expect(answersBlock(prompts[0]!)).toBe('Agent: "Do coupons stack?" → Developer: "No"')
+})
+
+test('each side longer than 400 characters is cut to 400, the agent message from its start', async ($, on) => {
+  const prompts: string[] = []
+  const clock = mock.clock(on)
+  const [question, answer, said, reply] = ['q', 'a', 's', 'r'].map(letter => `${letter.toUpperCase()}${letter.repeat(500)}${letter.toUpperCase()}`) as [string, string, string, string]
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  on('session.messages', (_, e) => ({ value: [{ role: 'assistant', text: e.agentId === 'a1' ? 'Done.' : said, toolUses: [] }] }))
+  on('agent.list', () => ({ value: [] }))
+  on('tool.call', () => ({ result: { ...ASKED, answers: { [question]: answer } } }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('model.complete', (_, e) => {
+    prompts.push(String(e.prompt))
+    return { value: { isAnswered: true, text: '{"decisions":[],"needs":[],"resolved":[]}', usage: USAGE } }
+  })
+
+  await $.tool.call({ tool: 'AskUserQuestion', tool_use_id: 'q1', ...ASKED })
+  await $.prompt.submit({ text: reply, origin: { kind: 'composer' }, wait: false })
+  await turn($, 't1', 'a1')
+  await clock.settle()
+
+  const head = (text: string) => `${text.slice(0, 399)}…`
+  expect(answersBlock(prompts[0]!)).toBe(
+    `Agent asked: "${head(question)}" → Developer: "${head(answer)}"\nAgent: "…${said.slice(-399)}" → Developer: "${head(reply)}"`,
+  )
 })
 
 test('only the last 20 replies are kept, each side clipped', async ($, on) => {
@@ -746,16 +922,16 @@ test('only the last 20 replies are kept, each side clipped', async ($, on) => {
   expect(lines).toHaveLength(20)
   expect(lines[0]).toContain('Developer: "reply 2 ')
   expect(lines[0]).toContain('x Which one?" → Developer')
-  expect(lines[0]!.length).toBeLessThan(430)
+  expect(lines[0]!.length).toBeLessThan(830)
 })
 
 test('the text that entered is remembered, not the text another hook rewrote', async ($, on) => {
   const prompts: string[] = []
   const clock = engine(on, [], prompts)
-  on('prompt.submit', (_, e) => ({ text: e.text === 'Drop it all' ? '' : 'Keep the new one' }))
+  on('prompt.submit', (_, e) => (e.text === 'Drop it all' ? { drop: 'blocked' } : { text: 'Keep the new one' }))
 
   await $.prompt.submit({ text: 'Keep the old one', origin: { kind: 'composer' }, wait: false })
-  await $.prompt.submit({ text: 'Drop it all', origin: { kind: 'composer' }, wait: false })
+  expect(await $.prompt.submit({ text: 'Drop it all', origin: { kind: 'composer' }, wait: false })).toEqual({ drop: 'blocked' })
   await turn($, 't1', 'a1')
   await clock.settle()
 
