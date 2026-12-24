@@ -8,6 +8,9 @@ const MAX_WHO_CHARS = 60
 const MAX_TOOL_CHARS = 100
 const MAX_TEXT_CHARS = 240
 const RECENT_DECISIONS = 20
+const MAX_SIDE_CHARS = 400
+const MAX_TURN_ANSWER_CHARS = 4_000
+export const MAX_ANSWERS = 20
 
 export const SYSTEM = `You read one turn of a Claude Code session (the main session or one of its subagents) and pick out what the developer should see in a running summary beside the chat. Answer only with JSON of this shape: {"decisions":[{"kind":"plan|review|choice","text":"..."}],"needs":[{"text":"..."}],"resolved":[3]}
 
@@ -17,6 +20,7 @@ decisions: what the agent settled on its own that the developer did not explicit
 - choice: it picked one option among several, assumed something it could not check, chose a default or a value, or settled an open question itself.
 Compare what the agent did (its text and the AGENT RAN lines) with the developer's request and the approved plan, when one is given: a step left out or an action the plan does not cover is a plan decision even when the agent does not say so.
 Leave out routine steps (reading files, running tests, fixing a mistake it just made), anything the developer explicitly asked for, plain results, and options it only proposes without acting on them.
+A choice or instruction of the developer is never a decision of the agent, not even when a subagent or a later turn carries it out. You find them under "The developer's answers and instructions in this session", in DEVELOPER ANSWERED lines and in the answers an AskUserQuestion RETURNED line quotes.
 
 needs: what the agent says it needs from the developer: a decision, an answer, an approval, a review, or an action only they can take (a login, a key, access). Only when the turn says so or is clearly blocked on it. Not a passing offer such as "want me to also...?" unless the work waits on the answer.
 
@@ -31,6 +35,7 @@ decisions: what you settled on your own that the developer did not explicitly as
 - review: you accepted, rejected, deferred or partly applied findings of a code review, a test run, a linter or another agent's report. Say which finding and what you did.
 - choice: you picked one option among several, assumed something you could not check, chose a default or a value, or settled an open question yourself.
 Leave out routine steps (reading files, running tests, fixing your own mistake), anything the developer explicitly asked for, and plain results.
+A choice or instruction the developer gave, as an answer to AskUserQuestion or in the chat, is not your decision, not even when you or a subagent carry it out later.
 
 needs: what you need from the developer before the work can go on: a decision, an answer, an approval, a review, or an action only they can take (a login, a key, access). Record it when you ask for it.
 
@@ -74,7 +79,7 @@ export type Found = {
   resolved: number[]
 }
 
-type ToolUse = { tool: string; input: Record<string, unknown>; result?: unknown }
+type ToolUse = { tool: string; input: Record<string, unknown>; result?: unknown; text?: string; isError?: boolean }
 type Row = { role: 'user' | 'assistant'; text: string; toolUses?: readonly ToolUse[]; toolResults?: readonly unknown[] }
 
 const ARG_KEYS = ['description', 'file_path', 'command', 'pattern', 'url', 'path', 'query']
@@ -83,6 +88,71 @@ function toolLine(use: ToolUse): string {
   const arg = ARG_KEYS.map(key => use.input[key]).find(value => typeof value === 'string')
 
   return clip(typeof arg === 'string' ? `${use.tool}: ${arg}` : use.tool, MAX_TOOL_CHARS)
+}
+
+type Asked = { questions?: readonly { question?: unknown }[] }
+type Answered = Asked & {
+  answers?: Record<string, unknown>
+  annotations?: Record<string, { notes?: unknown } | undefined>
+  response?: unknown
+  afkTimeoutMs?: number
+}
+
+// The input of a refused or rejected call is whatever the agent sent, so its shape is not trusted.
+const questionsOf = ({ questions }: Asked) =>
+  Array.isArray(questions) ? (questions as Asked['questions'] & object).flatMap(one => (typeof one?.question === 'string' ? [one.question] : [])).join(' / ') : ''
+
+/** What the developer replied in an AskUserQuestion result; empty when the dialog timed out or got no answer. */
+export function answersOf(result: unknown): { question: string; answer: string }[] {
+  const given = (result ?? {}) as Answered
+  if (given.afkTimeoutMs !== undefined) return []
+  const picked = Object.entries(given.answers ?? {}).flatMap(([question, answer]) => {
+    if (typeof answer !== 'string' || answer.trim() === '') return []
+    const notes = given.annotations?.[question]?.notes
+
+    return [{ question, answer: typeof notes === 'string' && notes.trim() !== '' ? `${answer} (note: ${notes})` : answer }]
+  })
+  const { response } = given
+  if (typeof response !== 'string' || response.trim() === '') return picked
+
+  return [...picked, { question: questionsOf(given), answer: response }]
+}
+
+function askedLines(use: ToolUse): string[] {
+  const replies = answersOf(use.result)
+  if (replies.length > 0) {
+    return replies.flatMap(one => [`AGENT ASKED: ${clip(one.question, MAX_SIDE_CHARS)}`, `DEVELOPER ANSWERED: ${clip(one.answer, MAX_TURN_ANSWER_CHARS)}`])
+  }
+  // A refusal, or a text without the structured result, may not be an answer, so it is not labelled as one.
+  const returned = use.isError || use.result === undefined ? (use.text ?? '').trim() : ''
+
+  return [
+    `AGENT ASKED: ${clip(questionsOf(use.input as Asked), MAX_SIDE_CHARS)}`,
+    returned === '' ? 'DEVELOPER did not answer' : `AskUserQuestion RETURNED: ${clip(returned, MAX_TURN_ANSWER_CHARS)}`,
+  ]
+}
+
+export function askedEntries(result: unknown): string[] {
+  return answersOf(result).map(one => `Agent asked: "${clip(one.question, MAX_SIDE_CHARS)}" → Developer: "${clip(one.answer, MAX_SIDE_CHARS)}"`)
+}
+
+/** A reply's `>` lines, without their markers, apart from the developer's own lines. */
+export function splitQuotes(text: string): { quoted: string; own: string } {
+  const lines = text.split('\n')
+  const isQuote = (line: string) => line.trimStart().startsWith('>')
+
+  return {
+    quoted: lines.filter(isQuote).map(line => line.replace(/^[\s>]+/, '')).join('\n').trim(),
+    own: lines.filter(line => !isQuote(line)).join('\n').trim(),
+  }
+}
+
+export function replyEntry(said: string, reply: string): string {
+  const flat = said.replace(/\s+/g, ' ').trim()
+  const end = flat.length > MAX_SIDE_CHARS ? `…${flat.slice(1 - MAX_SIDE_CHARS)}` : flat
+  const developer = `Developer: "${clip(reply, MAX_SIDE_CHARS)}"`
+
+  return end === '' ? developer : `Agent: "${end}" → ${developer}`
 }
 
 export function planFrom(rows: readonly Row[]): string {
@@ -101,7 +171,8 @@ export function turnText(rows: readonly Row[], prompt: string): string {
     .flatMap(row => {
       const said = row.text.trim() === '' ? [] : [`${row.role === 'user' ? 'DEVELOPER' : 'AGENT'}: ${row.text.trim()}`]
       const ran = row.role === 'assistant' && (row.toolUses?.length ?? 0) > 0 ? [`AGENT RAN: ${row.toolUses!.map(toolLine).join('; ')}`] : []
-      return [...said, ...ran]
+      const asked = (row.toolUses ?? []).filter(use => use.tool === 'AskUserQuestion').flatMap(askedLines)
+      return [...said, ...ran, ...asked]
     })
   if (!lines.some(line => line.startsWith('AGENT: '))) return ''
   const opening = prompt.trim()
@@ -125,13 +196,14 @@ export function clipAsk(text: string): string {
 
 export const isOpenNeed = (item: SummaryItem) => item.kind === 'need' && !item.isResolved
 
-export function promptFor(turn: string, who: string, items: readonly SummaryItem[], ask: string, plan: string): string {
+export function promptFor(turn: string, who: string, items: readonly SummaryItem[], ask: string, plan: string, answers: readonly string[]): string {
   const open = items.filter(isOpenNeed)
   const recent = items.filter(item => item.kind !== 'need').slice(-RECENT_DECISIONS)
 
   return [
     `The developer's first request in this session:\n${ask === '' ? '(not known)' : ask}`,
     `The latest approved plan:\n${plan === '' ? '(none)' : plan}`,
+    `The developer's answers and instructions in this session:\n${answers.length === 0 ? '(none)' : answers.join('\n')}`,
     `This turn is from: ${who === '' ? 'the main session' : `a subagent, "${who}"`}`,
     `Open needs (id: text):\n${open.length === 0 ? '(none)' : open.map(item => `${item.id}: ${item.text}`).join('\n')}`,
     `Decisions already listed:\n${recent.length === 0 ? '(none)' : recent.map(item => `- ${item.text}`).join('\n')}`,

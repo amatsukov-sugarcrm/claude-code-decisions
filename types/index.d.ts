@@ -12,6 +12,7 @@ export type PendingTurn = {
   id: number
   turn: string
   who: string
+  answers?: string[]
 }
 
 declare module 'claude-code' {
@@ -20,6 +21,7 @@ declare module 'claude-code' {
       items: Shaped<SummaryItem[]>
       ask: string
       plan: string
+      answers: string[]
       model: string
       pending: Shaped<PendingTurn[]>
     }
