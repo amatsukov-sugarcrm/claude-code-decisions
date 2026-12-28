@@ -33,10 +33,13 @@ const FILTERS = ['all', 'plan', 'choice', 'review'] as const
 const ICON_WIDTH = 3
 const LABEL_WIDTH = Math.max(...Object.values(KIND).map(kind => kind.label.length)) + 3
 
+const SUBAGENT = 'subagent'
+
 async function appendQuote($: EngineInterface, item: SummaryItem, after = '') {
   const { text } = await $.prompt.read()
   const lead = text === '' || text.endsWith('\n') ? '' : '\n'
-  await $.prompt.fill({ text: `${lead}> ${item.text}\n${after}`, mode: 'append' })
+  const source = item.who === '' ? '' : item.who === SUBAGENT ? 'Subagent: ' : `Subagent "${item.who}": `
+  await $.prompt.fill({ text: `${lead}> ${source}${item.text}\n${after}`, mode: 'append' })
 }
 
 const RECORD_TOOL: ToolSpec = { name: 'record', title: 'Record decisions', description: RECORD, inputSchema: SCHEMA, isDeferred: false }
@@ -47,7 +50,7 @@ async function whoOf($: EngineInterface, agentId: string | undefined) {
   if (agentId === undefined) return ''
   const agent = agents.get(agentId) ?? (await $.agent.list()).find(one => one.id === agentId)?.description
 
-  return agent || 'subagent'
+  return agent || SUBAGENT
 }
 
 async function rowsOf($: EngineInterface, query: { agentId?: string; last?: number; after?: string }) {
@@ -356,6 +359,11 @@ export const register: Register = (on, options) => {
                 label="Dismiss"
                 onPress={() => update($, items, now => now.map(one => (one.id === item.id ? { ...one, isResolved: true } : one)), { lasts: 'transcript' })}
               />
+            </Box>
+          )}
+          {item.kind !== 'need' && (
+            <Box>
+              <Button key={`ask-${item.id}`} label="Ask" onPress={() => appendQuote($, item)} />
             </Box>
           )}
         </Box>

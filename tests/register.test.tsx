@@ -543,6 +543,82 @@ test('a need offers Answer and Explain in the prompt box and Dismiss to settle i
   await pane.unmount()
 })
 
+test('every decision offers Ask, which quotes it in the prompt box', async ($, on) => {
+  const clock = engine(on, [
+    {
+      decisions: [
+        { kind: 'plan', text: 'Skipped the coupon step' },
+        { kind: 'review', text: 'Rejected two lint findings as noise' },
+        { kind: 'choice', text: 'Stored coupon rates as fractions' },
+      ],
+      needs: [{ text: 'Add the Stripe key to .env' }],
+      resolved: [],
+    },
+  ], [])
+  const filled: { text: string; mode?: string }[] = []
+  let draft = ''
+  on('prompt.read', () => ({ value: { text: draft, cursor: draft.length } }))
+  on('prompt.fill', (_, e) => {
+    filled.push({ text: e.text, mode: e.mode })
+    draft += e.text
+    return { isFilled: true }
+  })
+
+  await turn($, 't1')
+  await clock.settle()
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  for (const id of [1, 2, 3]) {
+    expect((await pane.find({ key: `ask-${id}` }))?.props.label).toBe('Ask')
+    expect(await pane.find({ key: `answer-${id}` })).toBeUndefined()
+    expect(await pane.find({ key: `explain-${id}` })).toBeUndefined()
+    expect(await pane.find({ key: `dismiss-${id}` })).toBeUndefined()
+  }
+  expect(await pane.find({ key: 'ask-4' })).toBeUndefined()
+  expect(await pane.find({ key: 'answer-4' })).toBeDefined()
+
+  await pane.press({ key: 'ask-1' })
+  await pane.press({ key: 'ask-2' })
+  draft = 'Why skip the coupon step?'
+  await pane.press({ key: 'ask-3' })
+  expect(filled).toEqual([
+    { text: '> Skipped the coupon step\n', mode: 'append' },
+    { text: '> Rejected two lint findings as noise\n', mode: 'append' },
+    { text: '\n> Stored coupon rates as fractions\n', mode: 'append' },
+  ])
+  await pane.unmount()
+})
+
+test("a quote of a subagent's entry names the subagent, or says Subagent without a description", async ($, on) => {
+  const clock = engine(on, [
+    { decisions: [{ kind: 'review', text: 'Rejected two lint findings as noise' }], needs: [{ text: 'Pick the retry count' }], resolved: [] },
+    { decisions: [{ kind: 'choice', text: 'Chose a 3 second timeout' }], needs: [], resolved: [] },
+  ], [])
+  const filled: { text: string; mode?: string }[] = []
+  let draft = ''
+  on('prompt.read', () => ({ value: { text: draft, cursor: draft.length } }))
+  on('prompt.fill', (_, e) => {
+    filled.push({ text: e.text, mode: e.mode })
+    draft += e.text
+    return { isFilled: true }
+  })
+
+  await turn($, 't1', 'a1')
+  await turn($, 't2', 'a9')
+  await clock.settle()
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await pane.press({ key: 'ask-1' })
+  await pane.press({ key: 'answer-2' })
+  await pane.press({ key: 'ask-3' })
+  expect(filled).toEqual([
+    { text: '> Subagent "Review the diff": Rejected two lint findings as noise\n', mode: 'append' },
+    { text: '> Subagent "Review the diff": Pick the retry count\n', mode: 'append' },
+    { text: '> Subagent: Chose a 3 second timeout\n', mode: 'append' },
+  ])
+  await pane.unmount()
+})
+
 test('opening the pane reads the version on GitHub again', async ($, on) => {
   const github: { published: string | Error } = { published: '1.0.0' }
   const fetched: string[] = []
